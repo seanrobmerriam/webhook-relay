@@ -1,0 +1,27 @@
+# The relay plus the demo receiver, with short retry delays so
+# scripts/demo.sh finishes in a few seconds. Remove the RELAY_* overrides to
+# get the production defaults.
+services:
+  relay:
+    build: .
+    image: webhook-relay
+    ports:
+      - "8080:8080"
+    environment:
+      RELAY_BASE_DELAY_MS: "200"
+      RELAY_MAX_DELAY_MS: "2000"
+      RELAY_MAX_ATTEMPTS: "4"
+    volumes:
+      - relay-data:/data
+
+  receiver:
+    image: webhook-relay
+    command: ["demo-receiver"]
+    pull_policy: never
+    depends_on:
+      - relay
+    ports:
+      - "9090:9090"
+
+volumes:
+  relay-data:

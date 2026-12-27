@@ -135,9 +135,11 @@ Take in an event and fan it out to every endpoint subscribed to its type.
 - `type` (required): 1 to 100 characters of letters, digits, `.`, `_`, `-`.
 - `data` (required): any JSON object.
 
-Optional header `Idempotency-Key` (1 to 255 characters). Sending the same key
-again with the same body returns the original event with `200 OK` and creates
-no new deliveries. Sending the same key with a different body returns `409`.
+Optional header `Idempotency-Key` (1 to 255 visible ASCII characters).
+Sending the same key again with the same body returns the original event with
+`200 OK` and an `Idempotent-Replayed: true` header, and creates no new
+deliveries. Sending the same key with a different body returns `409`. Bodies
+are compared as JSON, so key order does not matter.
 
 `202 Accepted`
 
