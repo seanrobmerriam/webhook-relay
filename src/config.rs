@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::retry::RetryPolicy;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind_addr: String,
@@ -17,6 +19,7 @@ pub struct WorkerConfig {
     pub request_timeout: Duration,
     /// How often the worker looks for due deliveries when it is idle.
     pub poll_interval: Duration,
+    pub retry: RetryPolicy,
 }
 
 impl WorkerConfig {
@@ -34,6 +37,7 @@ impl Default for WorkerConfig {
             batch_size: 16,
             request_timeout: Duration::from_millis(10_000),
             poll_interval: Duration::from_millis(500),
+            retry: RetryPolicy::default(),
         }
     }
 }
@@ -48,6 +52,11 @@ impl Config {
                 batch_size: num("RELAY_BATCH_SIZE", defaults.batch_size)?,
                 request_timeout: millis("RELAY_REQUEST_TIMEOUT_MS", defaults.request_timeout)?,
                 poll_interval: millis("RELAY_POLL_INTERVAL_MS", defaults.poll_interval)?,
+                retry: RetryPolicy {
+                    max_attempts: num("RELAY_MAX_ATTEMPTS", defaults.retry.max_attempts)?,
+                    base_delay_ms: num("RELAY_BASE_DELAY_MS", defaults.retry.base_delay_ms)?,
+                    max_delay_ms: num("RELAY_MAX_DELAY_MS", defaults.retry.max_delay_ms)?,
+                },
             },
         })
     }

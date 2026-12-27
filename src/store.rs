@@ -536,8 +536,21 @@ impl Store {
                     attempt.response_body
                 ],
             )?;
+            // An endpoint deleted while this attempt was in flight gets no
+            // more retries.
+            let endpoint_deleted: bool = tx.query_row(
+                "SELECT p.deleted_at IS NOT NULL FROM deliveries d
+                 JOIN endpoints p ON p.id = d.endpoint_id WHERE d.id = ?1",
+                [&delivery_id],
+                |row| row.get(0),
+            )?;
+            let mut error = attempt.error.clone();
             let (status, next_attempt_at) = match next {
                 Next::Succeeded => ("succeeded", None),
+                Next::RetryAt(_) if endpoint_deleted => {
+                    error = Some("endpoint deleted".into());
+                    ("failed", None)
+                }
                 Next::RetryAt(at) => ("pending", Some(at)),
                 Next::Failed => ("failed", None),
             };
@@ -552,7 +565,7 @@ impl Store {
                     next_attempt_at,
                     attempt.number,
                     attempt.status_code,
-                    attempt.error,
+                    error,
                     now
                 ],
             )?;

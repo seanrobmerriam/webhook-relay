@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod error;
 mod ids;
+pub mod retry;
 pub mod signing;
 pub mod store;
 pub mod timefmt;

@@ -201,7 +201,7 @@ async fn deliveries_can_be_listed_and_filtered() {
     let relay = Relay::new();
     let ok = Receiver::start().await;
     let bad = Receiver::start().await;
-    bad.reply_with([Reply::status(500)]);
+    bad.reply_with([Reply::status(410)]);
     let (ok_id, _) = relay.endpoint(&ok.url, None).await;
     let (bad_id, _) = relay.endpoint(&bad.url, None).await;
     let first = relay.event("user.created", json!({ "n": 1 })).await;
