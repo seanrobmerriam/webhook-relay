@@ -176,7 +176,7 @@ Query parameters, all optional:
   "event_id": "evt_...",
   "endpoint_id": "ep_...",
   "status": "failed",
-  "attempt_count": 8,
+  "attempt_count": 12,
   "next_attempt_at": null,
   "last_status_code": 500,
   "last_error": "HTTP 500",
@@ -264,13 +264,14 @@ Defaults, all set through environment variables:
 
 | Variable | Default |
 |----------|---------|
-| `RELAY_MAX_ATTEMPTS` | 8 |
+| `RELAY_MAX_ATTEMPTS` | 12 |
 | `RELAY_BASE_DELAY_MS` | 5000 |
 | `RELAY_MAX_DELAY_MS` | 3600000 (1 hour) |
 | `RELAY_REQUEST_TIMEOUT_MS` | 10000 |
 
-With the defaults, a delivery that never succeeds is attempted over roughly
-an hour and a half before it is marked failed.
+With the defaults the retry delays run 5s, 10s, 20s and so on up to an hour,
+so a delivery that never succeeds is attempted for between about 1.2 and 2.4
+hours, depending on jitter, before it is marked failed.
 
 ### Crash safety
 

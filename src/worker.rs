@@ -4,28 +4,23 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use crate::clock::Clock;
 use crate::config::WorkerConfig;
+pub use crate::retry::Outcome;
 use crate::signing;
-use crate::store::{Attempt, Job, Next, Store, StoreError};
+use crate::store::{Attempt, Job, Store, StoreError};
 use crate::timefmt::to_rfc3339;
 
 /// How much of a receiver's response body is kept for debugging.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 1024;
 
-/// What one HTTP attempt produced.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    /// The receiver answered with this status.
-    Response { status: u16, body: String },
-    /// No response: timeout, refused connection, DNS failure and so on.
-    Error(String),
-}
+/// A number in `[0, 1]` used to spread out retries.
+pub type JitterSource = Arc<dyn Fn() -> f64 + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Worker {
@@ -33,6 +28,7 @@ pub struct Worker {
     clock: Arc<dyn Clock>,
     client: reqwest::Client,
     config: WorkerConfig,
+    jitter: JitterSource,
 }
 
 impl Worker {
@@ -47,7 +43,15 @@ impl Worker {
             clock,
             client,
             config,
+            jitter: Arc::new(rand::random::<f64>),
         }
+    }
+
+    /// Replaces the random jitter, so tests get a predictable schedule.
+    #[must_use]
+    pub fn with_jitter(mut self, jitter: impl Fn() -> f64 + Send + Sync + 'static) -> Self {
+        self.jitter = Arc::new(jitter);
+        self
     }
 
     /// The HTTP client used in production: honours the request timeout and
@@ -107,9 +111,13 @@ impl Worker {
         let outcome = self.send(&job, started_at).await;
         let duration_ms = i64::try_from(clock_start.elapsed().as_millis()).unwrap_or(i64::MAX);
 
-        let next = decide(&outcome);
+        let finished_at = self.clock.now_ms();
+        let next =
+            self.config
+                .retry
+                .next(&outcome, job.attempt_number, finished_at, (self.jitter)());
         let attempt = match outcome {
-            Outcome::Response { status, body } => Attempt {
+            Outcome::Response { status, body, .. } => Attempt {
                 number: job.attempt_number,
                 started_at,
                 duration_ms,
@@ -135,7 +143,7 @@ impl Worker {
             "delivery attempt finished"
         );
         self.store
-            .record_attempt(job.delivery_id, attempt, next, self.clock.now_ms())
+            .record_attempt(job.delivery_id, attempt, next, finished_at)
             .await
     }
 
@@ -170,19 +178,20 @@ impl Worker {
         match request.send().await {
             Ok(mut resp) => {
                 let status = resp.status().as_u16();
+                let retry_after_secs = resp
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
                 let body = read_prefix(&mut resp, self.config.request_timeout).await;
-                Outcome::Response { status, body }
+                Outcome::Response {
+                    status,
+                    body,
+                    retry_after_secs,
+                }
             }
             Err(err) => Outcome::Error(describe(&err)),
         }
-    }
-}
-
-/// Decides what happens to a delivery after an attempt.
-pub fn decide(outcome: &Outcome) -> Next {
-    match outcome {
-        Outcome::Response { status, .. } if (200..300).contains(status) => Next::Succeeded,
-        _ => Next::Failed,
     }
 }
 

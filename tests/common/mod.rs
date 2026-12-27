@@ -43,7 +43,8 @@ impl Relay {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let worker = Worker::new(store, clock.clone(), client, config);
+        // Full delay every time, so retry times are predictable.
+        let worker = Worker::new(store, clock.clone(), client, config).with_jitter(|| 1.0);
         Self {
             state,
             clock,
