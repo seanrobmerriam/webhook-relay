@@ -23,3 +23,19 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-targets
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the relay and demo receiver
+        run: docker compose up -d --build
+      - name: Run the demo
+        run: RECEIVER_HOOKS_URL=http://receiver:9090 ./scripts/demo.sh
+      - name: Logs
+        if: always()
+        run: docker compose logs
+      - name: Stop
+        if: always()
+        run: docker compose down -v
