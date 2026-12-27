@@ -115,7 +115,7 @@ impl Worker {
         let next =
             self.config
                 .retry
-                .next(&outcome, job.attempt_number, finished_at, (self.jitter)());
+                .next(&outcome, job.cycle_attempt, finished_at, (self.jitter)());
         let attempt = match outcome {
             Outcome::Response { status, body, .. } => Attempt {
                 number: job.attempt_number,

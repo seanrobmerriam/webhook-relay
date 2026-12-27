@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS events (
     id         TEXT PRIMARY KEY,
     type       TEXT NOT NULL,
     data       TEXT NOT NULL,     -- JSON object
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    idempotency_key TEXT UNIQUE,
+    request_hash    TEXT          -- SHA-256 of type and data, to spot key reuse
 );
 
 CREATE TABLE IF NOT EXISTS deliveries (
@@ -34,6 +36,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     endpoint_id      TEXT NOT NULL REFERENCES endpoints(id),
     status           TEXT NOT NULL CHECK (status IN ('pending', 'in_flight', 'succeeded', 'failed')),
     attempt_count    INTEGER NOT NULL DEFAULT 0,
+    cycle_start      INTEGER NOT NULL DEFAULT 0, -- attempt_count when the current retry cycle began
     next_attempt_at  INTEGER,
     locked_until     INTEGER,
     last_status_code INTEGER,
@@ -166,10 +169,32 @@ pub struct DeliveryFilter {
 #[derive(Debug, Clone)]
 pub struct Job {
     pub delivery_id: String,
+    /// Attempt number over the delivery's whole life.
     pub attempt_number: i64,
+    /// Attempt number within the current retry cycle; a replay starts a new cycle.
+    pub cycle_attempt: i64,
     pub url: String,
     pub secret: String,
     pub event: Event,
+}
+
+/// The result of [`Store::create_event`].
+#[derive(Debug, Clone)]
+pub enum CreatedEvent {
+    Created(Event, Vec<Delivery>),
+    /// The idempotency key was used before with the same body.
+    Existing(Event, Vec<Delivery>),
+    /// The idempotency key was used before with a different body.
+    KeyConflict,
+}
+
+/// The result of [`Store::replay_delivery`].
+#[derive(Debug, Clone)]
+pub enum Replay {
+    Replayed(Delivery),
+    NotFound,
+    NotFailed(DeliveryStatus),
+    EndpointDeleted,
 }
 
 /// What to do with a delivery after an attempt.
@@ -306,14 +331,40 @@ impl Store {
 
     /// Stores an event and creates one pending delivery for every live
     /// endpoint subscribed to its type, all in one transaction.
+    ///
+    /// With an idempotency key, a second call with the same key and the same
+    /// body returns the first event instead of creating another; the same key
+    /// with a different body is a conflict.
     pub async fn create_event(
         &self,
         event_type: String,
         data: serde_json::Value,
+        idempotency_key: Option<String>,
         now: i64,
-    ) -> Result<(Event, Vec<Delivery>)> {
+    ) -> Result<CreatedEvent> {
         self.call(move |conn| {
             let tx = conn.transaction()?;
+            let request_hash = idempotency_key
+                .as_ref()
+                .map(|_| request_hash(&event_type, &data))
+                .transpose()?;
+            if let Some(key) = &idempotency_key {
+                let existing: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT id, request_hash FROM events WHERE idempotency_key = ?1",
+                        [key],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((id, hash)) = existing {
+                    if hash != request_hash {
+                        return Ok(CreatedEvent::KeyConflict);
+                    }
+                    let (event, deliveries) =
+                        load_event(&tx, &id)?.expect("event exists for its idempotency key");
+                    return Ok(CreatedEvent::Existing(event, deliveries));
+                }
+            }
             let event = Event {
                 id: new_id("evt"),
                 event_type,
@@ -321,12 +372,15 @@ impl Store {
                 created_at: now,
             };
             tx.execute(
-                "INSERT INTO events (id, type, data, created_at) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO events (id, type, data, created_at, idempotency_key, request_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     event.id,
                     event.event_type,
                     serde_json::to_string(&event.data)?,
-                    event.created_at
+                    event.created_at,
+                    idempotency_key,
+                    request_hash
                 ],
             )?;
 
@@ -366,33 +420,13 @@ impl Store {
                 deliveries.push(delivery);
             }
             tx.commit()?;
-            Ok((event, deliveries))
+            Ok(CreatedEvent::Created(event, deliveries))
         })
         .await
     }
 
     pub async fn get_event(&self, id: String) -> Result<Option<(Event, Vec<Delivery>)>> {
-        self.call(move |conn| {
-            let Some(event) = conn
-                .query_row(
-                    "SELECT id, type, data, created_at FROM events WHERE id = ?1",
-                    [&id],
-                    event_row,
-                )
-                .optional()?
-            else {
-                return Ok(None);
-            };
-            let event = event.into_event()?;
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE event_id = ?1 ORDER BY created_at, rowid"
-            ))?;
-            let deliveries = stmt
-                .query_map([&id], delivery_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(Some((event, deliveries)))
-        })
-        .await
+        self.call(move |conn| load_event(conn, &id)).await
     }
 
     pub async fn list_deliveries(&self, filter: DeliveryFilter) -> Result<Vec<Delivery>> {
@@ -452,6 +486,81 @@ impl Store {
         .await
     }
 
+    /// Sends a failed delivery again, starting a fresh retry cycle.
+    pub async fn replay_delivery(&self, id: String, now: i64) -> Result<Replay> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let found: Option<(String, bool)> = tx
+                .query_row(
+                    "SELECT d.status, p.deleted_at IS NOT NULL FROM deliveries d
+                     JOIN endpoints p ON p.id = d.endpoint_id WHERE d.id = ?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let result = match found {
+                None => Replay::NotFound,
+                Some((_, true)) => Replay::EndpointDeleted,
+                Some((status, false)) if status != "failed" => Replay::NotFailed(
+                    DeliveryStatus::parse(&status).unwrap_or(DeliveryStatus::Pending),
+                ),
+                Some(_) => {
+                    tx.execute(
+                        "UPDATE deliveries
+                         SET status = 'pending', next_attempt_at = ?2, cycle_start = attempt_count,
+                             updated_at = ?2
+                         WHERE id = ?1",
+                        params![id, now],
+                    )?;
+                    let delivery = tx.query_row(
+                        &format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1"),
+                        [&id],
+                        delivery_row,
+                    )?;
+                    Replay::Replayed(delivery)
+                }
+            };
+            tx.commit()?;
+            Ok(result)
+        })
+        .await
+    }
+
+    /// Replays every failed delivery for an endpoint, optionally only those
+    /// created at or after `since`. Returns `None` if the endpoint does not
+    /// exist or was deleted.
+    pub async fn replay_endpoint(
+        &self,
+        endpoint_id: String,
+        since: Option<i64>,
+        now: i64,
+    ) -> Result<Option<usize>> {
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            let live: bool = tx
+                .query_row(
+                    "SELECT 1 FROM endpoints WHERE id = ?1 AND deleted_at IS NULL",
+                    [&endpoint_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !live {
+                return Ok(None);
+            }
+            let replayed = tx.execute(
+                "UPDATE deliveries
+                 SET status = 'pending', next_attempt_at = ?3, cycle_start = attempt_count,
+                     updated_at = ?3
+                 WHERE endpoint_id = ?1 AND status = 'failed' AND created_at >= ?2",
+                params![endpoint_id, since.unwrap_or(i64::MIN), now],
+            )?;
+            tx.commit()?;
+            Ok(Some(replayed))
+        })
+        .await
+    }
+
     /// Claims up to `limit` deliveries that are due: pending ones whose next
     /// attempt time has come, and in-flight ones whose lease ran out because a
     /// worker died mid-attempt. Claimed deliveries move to `in_flight` with a
@@ -461,7 +570,7 @@ impl Store {
             let tx = conn.transaction()?;
             let jobs = {
                 let mut stmt = tx.prepare(
-                    "SELECT d.id, d.attempt_count, p.url, p.secret,
+                    "SELECT d.id, d.attempt_count, d.cycle_start, p.url, p.secret,
                             e.id, e.type, e.data, e.created_at
                      FROM deliveries d
                      JOIN endpoints p ON p.id = d.endpoint_id
@@ -475,23 +584,24 @@ impl Store {
                 let rows = stmt.query_map(params![now, limit], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
+                        (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
                         row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
                         RawEvent {
-                            id: row.get(4)?,
-                            event_type: row.get(5)?,
-                            data: row.get(6)?,
-                            created_at: row.get(7)?,
+                            id: row.get(5)?,
+                            event_type: row.get(6)?,
+                            data: row.get(7)?,
+                            created_at: row.get(8)?,
                         },
                     ))
                 })?;
                 let mut jobs = Vec::new();
                 for row in rows {
-                    let (delivery_id, attempt_count, url, secret, event) = row?;
+                    let (delivery_id, (attempt_count, cycle_start), url, secret, event) = row?;
                     jobs.push(Job {
                         delivery_id,
                         attempt_number: attempt_count + 1,
+                        cycle_attempt: attempt_count + 1 - cycle_start,
                         url,
                         secret,
                         event: event.into_event()?,
@@ -662,4 +772,34 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<RawEvent> {
         data: row.get(2)?,
         created_at: row.get(3)?,
     })
+}
+
+fn load_event(conn: &Connection, id: &str) -> Result<Option<(Event, Vec<Delivery>)>> {
+    let Some(event) = conn
+        .query_row(
+            "SELECT id, type, data, created_at FROM events WHERE id = ?1",
+            [id],
+            event_row,
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let event = event.into_event()?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE event_id = ?1 ORDER BY created_at, rowid"
+    ))?;
+    let deliveries = stmt
+        .query_map([id], delivery_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some((event, deliveries)))
+}
+
+/// Hex SHA-256 of the request's type and data. serde_json keeps object keys
+/// sorted, so the same JSON always hashes the same way.
+fn request_hash(event_type: &str, data: &serde_json::Value) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let canonical = serde_json::to_vec(&serde_json::json!({ "type": event_type, "data": data }))?;
+    let digest = Sha256::digest(&canonical);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
